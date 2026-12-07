@@ -308,9 +308,17 @@ mod windows_loader_tests {
 
     #[test]
     fn existing_dll_keeps_the_windows_loader_error() {
-        let path = crate::store::data_dir().join("invalid-test-engine.dll");
-        std::fs::write(&path, b"invalid DLL").unwrap();
-        let error = open_library([path.clone()]).err().expect("invalid playback library");
+        // A fresh CI runner does not have AniZen's application data directory.
+        // Keep the fixture isolated from real user data and concurrent test runs.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("anizen-mpv-test-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create DLL test fixture directory");
+        let path = dir.join("invalid-test-engine.dll");
+        std::fs::write(&path, b"invalid DLL").expect("write invalid DLL fixture");
+        let result = open_library([path.clone()]);
+        std::fs::remove_dir_all(&dir).expect("remove DLL test fixture");
+        let error = result.err().expect("invalid playback library");
         assert!(error.contains(&*path.to_string_lossy()));
         assert!(error.contains("193"), "{error}");
     }
