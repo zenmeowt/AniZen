@@ -22,3 +22,7 @@ Original AniZen code: MIT, see LICENSE. The embedded libmpv binding is adapted f
 
 ## Catalog UI revision
 Dark green-accented native shell, featured title, poster cards, latest episodes and popularity-ranked catalog. The older `/api/top/anime` route returned 404 in CI and was replaced. Search succeeded in the prior live smoke test. Latest and popularity routes remain subject to the live smoke test; no fake titles or alternate catalog providers are used.
+
+## Movies & TV tab (Windows)
+
+Select **Movies & TV** in the sidebar to open the actual PopcornMovies website inside an isolated WebView2 panel. It is a combined website tab, not a native movie catalog or a libmpv playback provider. No API key is required. Install the Microsoft Edge WebView2 Runtime if it is missing. The site may fail to load or play content because of site-side availability, restrictions, or browser compatibility; AniZen does not bypass these restrictions. No native IPC handler, stream extraction, custom script injection, external pop-up window, or automatic download is provided. The panel uses an incognito browser profile and is destroyed when leaving the tab. Website history, favorites and playback progress do not sync to AniZen's local library. The native anime catalog and player remain separate.

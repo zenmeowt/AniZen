@@ -1,6 +1,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 mod mpv;
 mod artwork;
+mod popcorn;
 mod provider;
 mod store;
 // The upstream player exposes optional performance counters; AniZen keeps them disabled.
@@ -21,9 +22,9 @@ use mpv::{Mpv,MpvEvent,PropValue};
 use anyhow::{Result,ensure,Context as _};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Page{Discover,Details,Watchlist,Favorites,History,Player,Settings}
+enum Page{Discover,Details,MoviesTv,Watchlist,Favorites,History,Player,Settings}
 impl Page {
-    fn label(self)->&'static str {match self{Self::Discover=>"Discover",Self::Details=>"Anime details",Self::Watchlist=>"Watchlist",Self::Favorites=>"Favorites",Self::History=>"History",Self::Player=>"Player",Self::Settings=>"Settings"}}
+    fn label(self)->&'static str {match self{Self::Discover=>"Discover",Self::Details=>"Anime details",Self::MoviesTv=>"Movies & TV",Self::Watchlist=>"Watchlist",Self::Favorites=>"Favorites",Self::History=>"History",Self::Player=>"Player",Self::Settings=>"Settings"}}
 }
 enum Catalog { Home { popular: Vec<Anime>, latest: Vec<Anime>, notice: String }, List(Vec<Anime>), Detail(Details) }
 struct AniZen {
@@ -33,16 +34,19 @@ struct AniZen {
     key:Option<String>, media_title:String, pending_resume:Option<f64>, position:f64, duration:f64,
     paused:bool, speed:f64, subtitles:bool, last_saved:Instant, selected_episode:Option<String>,
     full:bool,
+    popcorn:Option<popcorn::Panel>,
+    popcorn_error:Option<String>,
 }
 impl AniZen {
     fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
         let (store,status)=match Store::local(){Ok(s)=>(Some(s),String::new()),Err(e)=>(None,e.to_string())};
-        let mut app=Self{page:Page::Discover,store,entries:vec![],search:cx.new(|cx|InputState::new(window,cx).placeholder("Search anime titles")),media:cx.new(|cx|InputState::new(window,cx).placeholder("Local video path or authorized HTTPS media URL")),results:vec![],latest:vec![],search_mode:false,featured:0,catalog_error:None,details:None,status,loading:false,request:0,engine:None,frame:None,old_frame:None,key:None,media_title:String::new(),pending_resume:None,position:0.,duration:0.,paused:true,speed:1.,subtitles:true,last_saved:Instant::now(),selected_episode:None,full:false};
+        let mut app=Self{page:Page::Discover,store,entries:vec![],search:cx.new(|cx|InputState::new(window,cx).placeholder("Search anime titles")),media:cx.new(|cx|InputState::new(window,cx).placeholder("Local video path or authorized HTTPS media URL")),results:vec![],latest:vec![],search_mode:false,featured:0,catalog_error:None,details:None,status,loading:false,request:0,engine:None,frame:None,old_frame:None,key:None,media_title:String::new(),pending_resume:None,position:0.,duration:0.,paused:true,speed:1.,subtitles:true,last_saved:Instant::now(),selected_episode:None,full:false,popcorn:None,popcorn_error:None};
         app.reload(); app.fetch(None,None,cx); app
     }
     fn reload(&mut self){if let Some(s)=&self.store{match s.entries(){Ok(v)=>self.entries=v,Err(e)=>self.status=e.to_string()}}}
     fn db(&mut self,f:impl FnOnce(&Store)->Result<()>,msg:&str){self.status=match &self.store{Some(s)=>match f(s){Ok(())=>msg.into(),Err(e)=>e.to_string()},None=>"Local storage unavailable".into()};self.reload();}
     fn fetch(&mut self,query:Option<String>,slug:Option<String>,cx:&mut Context<Self>){
+        self.popcorn.take();
         self.request+=1;let generation=self.request;self.loading=true;self.status="Loading ReAnime metadata…".into();
         self.catalog_error=None;
         self.page=if slug.is_some(){self.details=None;self.selected_episode=None;Page::Details}else{
@@ -79,7 +83,29 @@ impl AniZen {
         }).detach();
         cx.notify();
     }
-    fn navigate(&mut self,page:Page,cx:&mut Context<Self>){self.page=page;cx.notify();}
+    fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
+        if page!=Page::MoviesTv {self.popcorn.take();}
+        self.page=page;cx.notify();
+    }
+    fn open_popcorn(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        self.page=Page::MoviesTv;
+        self.popcorn_error=None;
+        // Do not play anime and a website at the same time.
+        if let Some(engine)=&self.engine{engine.set_flag("pause",true);}
+        if self.popcorn.is_none(){
+            match popcorn::Panel::new(window){
+                Ok(panel)=>{self.popcorn=Some(panel);self.status="PopcornMovies · third-party website".into();}
+                Err(e)=>{self.popcorn_error=Some(e.to_string());self.status="Movies & TV unavailable".into();}
+            }
+        }
+        cx.notify();
+    }
+    fn popcorn_action(&mut self, action:fn(&popcorn::Panel)->Result<()>,cx:&mut Context<Self>){
+        if let Some(panel)=&self.popcorn {
+            if let Err(e)=action(panel){self.status=format!("Movies & TV: {e}");}
+        }
+        cx.notify();
+    }
     fn save_progress(&mut self){
         if let (Some(s),Some(key))=(&self.store,&self.key){if self.pending_resume.is_none() && self.duration>0.0{
             if let Err(e)=s.save_position(key,self.position,self.duration){self.status=format!("Could not save progress: {e}");}
@@ -236,27 +262,44 @@ fn validate_media(raw:&str)->Result<String>{
     Ok(p.to_string_lossy().into_owned())
 }
 impl Render for AniZen {
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        if self.page==Page::MoviesTv{
+            if let Some(panel)=&mut self.popcorn{
+                if let Err(e)=panel.resize(window){self.popcorn_error=Some(e.to_string());self.popcorn.take();}
+            }
+        }else{self.popcorn.take();}
         let mut nav=div().w(px(178.)).flex_shrink_0().flex().flex_col().gap_2().p_3().bg(rgb(0x111713))
             .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(rgb(0x59dc8f)).px_2().py_3().child("AniZen"))
             .child(div().text_xs().text_color(rgb(0x87998d)).px_2().child("BROWSE"));
-        for p in [Page::Discover,Page::Watchlist,Page::Favorites,Page::History,Page::Player,Page::Settings]{
+        for p in [Page::Discover,Page::MoviesTv,Page::Watchlist,Page::Favorites,Page::History,Page::Player,Page::Settings]{
             let active=self.page==p || p==Page::Discover && self.page==Page::Details;
             let label=match p{Page::Discover=>"Home",_=>p.label()};
             nav=nav.child(div().id(SharedString::from(format!("nav-{label}"))).flex().items_center().gap_3()
                 .h(px(40.)).px_3().rounded_lg().cursor_pointer().text_sm().font_weight(FontWeight::MEDIUM)
                 .bg(rgb(if active{0x203d2b}else{0x111713})).text_color(rgb(if active{0x72e6a1}else{0xb5c3ba}))
-                .hover(|s|s.bg(rgb(0x26382c))).on_click(cx.listener(move|this,_,_,cx|{
-                    if p==Page::Discover && (this.search_mode || this.results.is_empty() && this.latest.is_empty()){this.fetch(None,None,cx);}else{this.navigate(p,cx);}
+                .hover(|s|s.bg(rgb(0x26382c))).on_click(cx.listener(move|this,_,window,cx|{
+                    if p==Page::MoviesTv{this.open_popcorn(window,cx);}
+                    else if p==Page::Discover && (this.search_mode || this.results.is_empty() && this.latest.is_empty()){this.fetch(None,None,cx);}else{this.navigate(p,cx);}
                 })).child(div().w(px(3.)).h(px(20.)).rounded_full().bg(rgb(if active{0x59dc8f}else{0x111713}))).child(label));
         }
         nav=nav.child(div().flex_1()).child(div().text_xs().text_color(rgb(0x87998d)).px_2().child("LOCAL LIBRARY · v0.2"));
-        let header=div().h(px(64.)).flex_none().flex().items_center().gap_3().px_5().bg(rgb(0x131b16))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
-            .child(action_button("search","Search",true).on_click(cx.listener(|this,_,_,cx|{let q=this.search.read(cx).value().to_string();this.fetch(Some(q),None,cx);})))
-            .child(action_button("refresh","Home",false).on_click(cx.listener(|this,_,_,cx|this.fetch(None,None,cx))));
+        let mut header=div().h(px(64.)).flex_none().flex().items_center().gap_3().px_5().bg(rgb(0x131b16));
+        if self.page==Page::MoviesTv{
+            header=header.child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Movies & TV"))
+                .child(div().text_xs().text_color(rgb(0x9bb2a2)).child("PopcornMovies · website panel")))
+                .child(action_button("popcorn-back","Back",false).on_click(cx.listener(|this,_,_,cx|this.popcorn_action(popcorn::Panel::back,cx))))
+                .child(action_button("popcorn-home","Home",false).on_click(cx.listener(|this,_,_,cx|this.popcorn_action(popcorn::Panel::home,cx))))
+                .child(action_button("popcorn-reload","Reload",true).on_click(cx.listener(|this,_,window,cx|{
+                    if this.popcorn.is_some(){this.popcorn_action(popcorn::Panel::reload,cx);}else{this.open_popcorn(window,cx);}
+                })));
+        }else{
+            header=header.child(div().flex_1().min_w_0().child(Input::new(&self.search)))
+                .child(action_button("search","Search",true).on_click(cx.listener(|this,_,_,cx|{let q=this.search.read(cx).value().to_string();this.fetch(Some(q),None,cx);})))
+                .child(action_button("refresh","Home",false).on_click(cx.listener(|this,_,_,cx|this.fetch(None,None,cx))));
+        }
         let mut body=div().flex().flex_col().gap_5().p_5();
-        if self.page!=Page::Discover{body=body.child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.page.label()));}
+        if self.page!=Page::Discover && self.page!=Page::MoviesTv{body=body.child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.page.label()));}
         match self.page{
             Page::Discover=>{
                 if self.loading {
@@ -281,6 +324,16 @@ impl Render for AniZen {
                     if !self.latest.is_empty(){body=body.child(self.catalog_section("Latest episodes","latest",&self.latest,12,cx));}
                     if !self.results.is_empty(){body=body.child(self.catalog_section("Popular anime","popular",&self.results,36,cx));}
                     if self.results.is_empty()&&self.latest.is_empty(){body=body.child("No catalog titles returned. Retry or search for an anime.");}
+                }
+            }
+            Page::MoviesTv=>{
+                if let Some(error)=&self.popcorn_error {
+                    body=body.child(div().rounded_xl().p_6().bg(rgb(0x202821)).flex().flex_col().gap_3()
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).child("Could not open Movies & TV"))
+                        .child(div().text_sm().child(error.clone()))
+                        .child(action_button("popcorn-retry","Retry",true).on_click(cx.listener(|this,_,window,cx|this.open_popcorn(window,cx)))));
+                }else{
+                    body=body.child(div().text_sm().text_color(rgb(0x9bb2a2)).child("Loading PopcornMovies website panel…"));
                 }
             }
             Page::Details=>{
@@ -326,7 +379,9 @@ impl Render for AniZen {
             .child(div().flex_1().min_w_0().flex().flex_col()
             .when(!self.full,|d|d.child(header))
             .child(div().id("content").flex_1().min_h_0().overflow_y_scroll().child(body))
-            .child(div().p_3().bg(rgb(0x131b16)).text_sm().text_color(rgb(0x9bb2a2)).child(self.status.clone())))
+            .child(div().h(px(32.)).flex_none().flex().items_center().px_3().bg(rgb(0x131b16)).text_sm().text_color(rgb(0x9bb2a2)).overflow_hidden().child(
+                if self.page==Page::MoviesTv{"PopcornMovies · third-party site · no native playback integration".into()}else{self.status.clone()}
+            )))
     }
 }
 fn main(){
