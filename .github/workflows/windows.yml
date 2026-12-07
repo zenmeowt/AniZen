@@ -1,0 +1,49 @@
+name: Windows x64 build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare MSVC Rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          cmake --version
+      - name: Build and test
+        run: |
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/anizen.exe dist/AniZen.exe -ErrorAction Stop
+          Copy-Item README.md, LICENSE dist/ -ErrorAction Stop
+          $hash = (Get-FileHash dist/AniZen.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  AniZen.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: AniZen-Windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
