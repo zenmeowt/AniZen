@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 mod mpv;
+mod artwork;
 mod provider;
 mod store;
 // The upstream player exposes optional performance counters; AniZen keeps them disabled.
@@ -24,10 +25,10 @@ enum Page{Discover,Details,Watchlist,Favorites,History,Player,Settings}
 impl Page {
     fn label(self)->&'static str {match self{Self::Discover=>"Discover",Self::Details=>"Anime details",Self::Watchlist=>"Watchlist",Self::Favorites=>"Favorites",Self::History=>"History",Self::Player=>"Player",Self::Settings=>"Settings"}}
 }
-enum Catalog { List(Vec<Anime>), Detail(Details) }
+enum Catalog { Home { popular: Vec<Anime>, latest: Vec<Anime>, notice: String }, List(Vec<Anime>), Detail(Details) }
 struct AniZen {
     page:Page, store:Option<Store>, entries:Vec<Entry>, search:Entity<InputState>, media:Entity<InputState>,
-    results:Vec<Anime>, details:Option<Details>, status:String, loading:bool, request:u64,
+    results:Vec<Anime>, latest:Vec<Anime>, search_mode:bool, featured:usize, catalog_error:Option<String>, details:Option<Details>, status:String, loading:bool, request:u64,
     engine:Option<Arc<Mpv>>, frame:Option<Arc<RenderImage>>, old_frame:Option<Arc<RenderImage>>,
     key:Option<String>, media_title:String, pending_resume:Option<f64>, position:f64, duration:f64,
     paused:bool, speed:f64, subtitles:bool, last_saved:Instant, selected_episode:Option<String>,
@@ -36,17 +37,29 @@ struct AniZen {
 impl AniZen {
     fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
         let (store,status)=match Store::local(){Ok(s)=>(Some(s),String::new()),Err(e)=>(None,e.to_string())};
-        let mut app=Self{page:Page::Discover,store,entries:vec![],search:cx.new(|cx|InputState::new(window,cx).placeholder("Search anime titles")),media:cx.new(|cx|InputState::new(window,cx).placeholder("Local video path or authorized HTTPS media URL")),results:vec![],details:None,status,loading:false,request:0,engine:None,frame:None,old_frame:None,key:None,media_title:String::new(),pending_resume:None,position:0.,duration:0.,paused:true,speed:1.,subtitles:true,last_saved:Instant::now(),selected_episode:None,full:false};
+        let mut app=Self{page:Page::Discover,store,entries:vec![],search:cx.new(|cx|InputState::new(window,cx).placeholder("Search anime titles")),media:cx.new(|cx|InputState::new(window,cx).placeholder("Local video path or authorized HTTPS media URL")),results:vec![],latest:vec![],search_mode:false,featured:0,catalog_error:None,details:None,status,loading:false,request:0,engine:None,frame:None,old_frame:None,key:None,media_title:String::new(),pending_resume:None,position:0.,duration:0.,paused:true,speed:1.,subtitles:true,last_saved:Instant::now(),selected_episode:None,full:false};
         app.reload(); app.fetch(None,None,cx); app
     }
     fn reload(&mut self){if let Some(s)=&self.store{match s.entries(){Ok(v)=>self.entries=v,Err(e)=>self.status=e.to_string()}}}
     fn db(&mut self,f:impl FnOnce(&Store)->Result<()>,msg:&str){self.status=match &self.store{Some(s)=>match f(s){Ok(())=>msg.into(),Err(e)=>e.to_string()},None=>"Local storage unavailable".into()};self.reload();}
     fn fetch(&mut self,query:Option<String>,slug:Option<String>,cx:&mut Context<Self>){
         self.request+=1;let generation=self.request;self.loading=true;self.status="Loading ReAnime metadata…".into();
-        self.page=if slug.is_some(){self.details=None;self.selected_episode=None;Page::Details}else{self.results.clear();Page::Discover};
+        self.catalog_error=None;
+        self.page=if slug.is_some(){self.details=None;self.selected_episode=None;Page::Details}else{
+            self.search_mode=query.is_some();self.results.clear();self.latest.clear();self.featured=0;Page::Discover
+        };
         let (tx,rx)=futures::channel::oneshot::channel();
         std::thread::spawn(move||{
-            let result=match (slug,query){(Some(s),_)=>provider::details(&s).map(Catalog::Detail),(_,Some(q))=>provider::search(&q).map(Catalog::List),_=>provider::trending().map(Catalog::List)};
+            let result=match (slug,query){(Some(s),_)=>provider::details(&s).map(Catalog::Detail),(_,Some(q))=>provider::search(&q).map(Catalog::List),_=>{
+                let popular=provider::trending();
+                let latest=provider::latest();
+                match (popular,latest) {
+                    (Ok(popular),Ok(latest))=>Ok(Catalog::Home{popular,latest,notice:String::new()}),
+                    (Ok(popular),Err(e))=>Ok(Catalog::Home{popular,latest:vec![],notice:format!("Latest episodes unavailable: {e:#}")}),
+                    (Err(e),Ok(latest))=>Ok(Catalog::Home{popular:vec![],latest,notice:format!("Popular anime unavailable: {e:#}")}),
+                    (Err(e),Err(_))=>Err(e),
+                }
+            }};
             let _=tx.send(result);
         });
         cx.spawn(async move |this,cx|{
@@ -55,10 +68,11 @@ impl AniZen {
                 if app.request!=generation{return;}
                 app.loading=false;
                 match result{
+                    Ok(Ok(Catalog::Home{popular,latest,notice}))=>{app.results=popular;app.latest=latest;app.status=if notice.is_empty(){"ReAnime · Catalog connected".into()}else{notice};},
                     Ok(Ok(Catalog::List(v)))=>{app.results=v;app.status=format!("{} titles",app.results.len());},
                     Ok(Ok(Catalog::Detail(v)))=>{app.status=format!("{} episodes",v.episodes.len());app.details=Some(v);},
-                    Ok(Err(e))=>app.status=format!("Source unavailable: {e:#}"),
-                    Err(_)=>app.status="Catalog worker stopped unexpectedly".into(),
+                    Ok(Err(e))=>{let msg=format!("Source unavailable: {e:#}");app.catalog_error=Some(msg.clone());app.status=msg;},
+                    Err(_)=>{app.status="Catalog worker stopped unexpectedly".into();app.catalog_error=Some(app.status.clone());},
                 }
                 cx.notify();
             });
@@ -133,17 +147,46 @@ impl AniZen {
         self.page=Page::Player;self.status="Opening media…".into();cx.notify();Ok(())
     }
     fn command(&mut self,args:&[&str]){if let Some(m)=&self.engine{if let Err(e)=m.command(args){self.status=e.to_string();}}}
-    fn card(&self,a:&Anime,cx:&mut Context<Self>)->impl IntoElement{
+    fn card(&self,a:&Anime,section:&str,cx:&mut Context<Self>)->impl IntoElement{
         let slug=a.slug.clone();
-        div().w(px(164.)).flex().flex_col().gap_2().p_2().bg(rgb(0x211e31)).rounded_lg()
-            .child(div().h(px(210.)).w_full().bg(rgb(0x342c4d)).rounded_lg().overflow_hidden().when_some(a.cover.clone(),|d,u|d.child(img(SharedString::from(u)).size_full().object_fit(ObjectFit::Cover))))
-            .child(div().text_sm().line_clamp(2).child(a.title.clone()))
-            .child(Button::new(SharedString::from(format!("details-{}",a.slug))).label("View anime").on_click(cx.listener(move|this,_,_,cx|this.fetch(None,Some(slug.clone()),cx))))
+        div().id(SharedString::from(format!("{section}-{}",a.slug))).w(px(150.)).flex_none().flex().flex_col().gap_2().p_1()
+            .rounded_lg().cursor_pointer().hover(|s|s.bg(rgb(0x202923)))
+            .on_click(cx.listener(move|this,_,_,cx|this.fetch(None,Some(slug.clone()),cx)))
+            .child(div().h(px(216.)).w_full().bg(rgb(0x202823)).rounded_lg().overflow_hidden()
+                .when_some(a.cover.clone(),|d,u|d.child(img(SharedString::from(u)).size_full().object_fit(ObjectFit::Cover)))
+                .when(a.cover.is_none(),|d|d.flex().items_center().justify_center().child(div().text_sm().text_color(rgb(0x738177)).child("No artwork"))))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(a.title.clone()))
+            .child(div().text_xs().text_color(rgb(0x95a59a)).line_clamp(1).child(if a.meta.is_empty(){"Anime".into()}else{a.meta.clone()}))
+    }
+    fn catalog_section(&self,label:&str,key:&str,items:&[Anime],limit:usize,cx:&mut Context<Self>)->impl IntoElement{
+        let mut grid=div().flex().flex_wrap().gap_4();
+        for a in items.iter().take(limit){grid=grid.child(self.card(a,key,cx));}
+        div().flex().flex_col().gap_3().child(div().flex().items_center().justify_between()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child(label.to_string()))
+            .child(div().text_xs().text_color(rgb(0x98a99c)).child(format!("{} titles",items.len()))))
+            .child(grid)
+    }
+    fn hero(&self,a:&Anime,cx:&mut Context<Self>)->impl IntoElement{
+        let slug=a.slug.clone();
+        let image=a.banner.clone().or_else(||a.cover.clone());
+        let description=if a.description.is_empty(){"Explore the series, browse its episodes and save it to your personal watchlist.".into()}else{a.description.clone()};
+        div().relative().min_h(px(296.)).rounded_xl().overflow_hidden().bg(rgb(0x15251d)).flex()
+            .child(div().flex_1().min_w_0().p_6().flex().flex_col().justify_center().gap_4()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x62d993)).child("FEATURED ANIME"))
+                .child(div().text_2xl().font_weight(FontWeight::BOLD).line_clamp(3).child(a.title.clone()))
+                .child(div().text_sm().text_color(rgb(0x9ec7aa)).child(a.meta.clone()))
+                .child(div().text_sm().text_color(rgb(0xc2cdc5)).line_clamp(3).child(description))
+                .child(div().flex().gap_3().items_center()
+                    .child(action_button("hero-details","View details",true).on_click(cx.listener(move|this,_,_,cx|this.fetch(None,Some(slug.clone()),cx))))
+                    .child(action_button("hero-prev","Previous",false).on_click(cx.listener(|this,_,_,cx|{let n=this.results.len().min(6);if n>0{this.featured=(this.featured+n-1)%n;}cx.notify();})))
+                    .child(action_button("hero-next","Next",false).on_click(cx.listener(|this,_,_,cx|{let n=this.results.len().min(6);if n>0{this.featured=(this.featured+1)%n;}cx.notify();})))))
+            .child(div().w(relative(0.46)).flex_none().bg(rgb(0x202d26)).overflow_hidden()
+                .when_some(image,|d,u|d.child(img(SharedString::from(u)).size_full().object_fit(ObjectFit::Cover))))
     }
     fn library_card(&self,e:&Entry,cx:&mut Context<Self>)->impl IntoElement{
         let id=e.id;let link=e.url.clone();
-        div().p_4().flex().flex_col().gap_2().bg(rgb(0x211e31)).rounded_lg().child(div().text_lg().child(e.title.clone()))
-        .child(div().text_sm().text_color(rgb(0xb9b4ca)).child(format!("{} episodes marked watched",e.watched)))
+        div().p_4().flex().flex_col().gap_2().bg(rgb(0x1b251e)).rounded_lg().child(div().text_lg().child(e.title.clone()))
+        .child(div().text_sm().text_color(rgb(0x9bafa0)).child(format!("{} episodes marked watched",e.watched)))
         .child(div().flex().flex_wrap().gap_2()
             .child(Button::new(SharedString::from(format!("open-{id}"))).label("View anime").on_click(cx.listener(move|this,_,_,cx|match provider::slug_from_link(&link){Ok(s)=>{this.db(|db|db.opened(id),"Opened anime details");this.fetch(None,Some(s),cx);},Err(e)=>{this.status=e.to_string();cx.notify();}})))
             .child(Button::new(SharedString::from(format!("fav-{id}"))).label(if e.favorite{"Unfavorite"}else{"Favorite"}).on_click(cx.listener(move|this,_,_,cx|{this.db(|s|s.favorite(id),"Favorite updated");cx.notify();})))
@@ -156,8 +199,8 @@ impl AniZen {
             .child(div().h(px(if self.full{620.}else{430.})).w_full().bg(rgb(0x050507)).rounded_lg().overflow_hidden()
                 .when_some(self.frame.clone(),|d,f|d.child(img(f).size_full().object_fit(ObjectFit::Contain))))
             .child(div().text_lg().child(self.media_title.clone()))
-            .child(div().w_full().h(px(5.)).rounded_lg().bg(rgb(0x40384c)).child(div().h_full().w(relative(if duration>0.{(position/duration).clamp(0.,1.) as f32}else{0.})).bg(rgb(0xa78bfa)).rounded_lg()))
-            .child(div().text_sm().text_color(rgb(0xc4b8e5)).child(format!("{} / {}   ·   {:.2}×",clock(position),clock(duration),self.speed)))
+            .child(div().w_full().h(px(5.)).rounded_lg().bg(rgb(0x34473a)).child(div().h_full().w(relative(if duration>0.{(position/duration).clamp(0.,1.) as f32}else{0.})).bg(rgb(0x59dc8f)).rounded_lg()))
+            .child(div().text_sm().text_color(rgb(0xa2c6ad)).child(format!("{} / {}   ·   {:.2}×",clock(position),clock(duration),self.speed)))
             .child(div().flex().flex_wrap().gap_2()
                 .child(Button::new("pause").label(if self.paused{"Play"}else{"Pause"}).on_click(cx.listener(|this,_,_,cx|{this.command(&["cycle","pause"]);cx.notify();})))
                 .child(Button::new("rewind").label("−10s").on_click(cx.listener(|this,_,_,_|this.command(&["seek","-10","relative"]))))
@@ -167,8 +210,14 @@ impl AniZen {
                 .child(Button::new("subs").label(if self.subtitles{"Subtitles on"}else{"Subtitles off"}).on_click(cx.listener(|this,_,_,cx|{this.subtitles=!this.subtitles;if let Some(m)=&this.engine{m.set_flag("sub-visibility",this.subtitles);}cx.notify();})))
                 .child(Button::new("sub-track").label("Next subtitle").on_click(cx.listener(|this,_,_,_|this.command(&["cycle","sid"]))))
                 .child(Button::new("fullscreen").label(if self.full{"Exit fullscreen"}else{"Fullscreen"}).on_click(cx.listener(|this,_,window,cx|{window.toggle_fullscreen();this.full=!this.full;cx.notify();}))))
-            .child(div().text_sm().text_color(rgb(0xb9b4ca)).child("Quality depends on the supplied media; adaptive source selection is not yet implemented."))
+            .child(div().text_sm().text_color(rgb(0x9bafa0)).child("Quality depends on the supplied media; adaptive source selection is not yet implemented."))
     }
+}
+fn action_button(id:impl Into<ElementId>,label:impl Into<SharedString>,primary:bool)->Stateful<Div>{
+    div().id(id.into()).flex_none().flex().items_center().justify_center().h(px(36.)).px_4()
+        .rounded_lg().text_sm().font_weight(FontWeight::MEDIUM).cursor_pointer()
+        .bg(rgb(if primary{0x53d78a}else{0x252e28})).text_color(rgb(if primary{0x0b2013}else{0xe4eee7}))
+        .hover(move|s|s.bg(rgb(if primary{0x79e3a5}else{0x34413a}))).child(label.into())
 }
 fn clock(v:f64)->String{let v=v.max(0.) as u64;format!("{}:{:02}",v/60,v%60)}
 fn validate_media(raw:&str)->Result<String>{
@@ -188,30 +237,58 @@ fn validate_media(raw:&str)->Result<String>{
 }
 impl Render for AniZen {
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let mut nav=div().w(px(190.)).flex_shrink_0().flex().flex_col().gap_3().p_4().bg(rgb(0x14121f))
-            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(rgb(0xb69bff)).child("AniZen"))
-            .child(div().text_xs().text_color(rgb(0xaca4bf)).child("YOUR ANIME. YOUR WAY."));
+        let mut nav=div().w(px(178.)).flex_shrink_0().flex().flex_col().gap_2().p_3().bg(rgb(0x111713))
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(rgb(0x59dc8f)).px_2().py_3().child("AniZen"))
+            .child(div().text_xs().text_color(rgb(0x87998d)).px_2().child("BROWSE"));
         for p in [Page::Discover,Page::Watchlist,Page::Favorites,Page::History,Page::Player,Page::Settings]{
-            nav=nav.child(Button::new(p.label()).label(if self.page==p{format!("• {}",p.label())}else{p.label().into()}).on_click(cx.listener(move|this,_,_,cx|{this.navigate(p,cx);})));
+            let active=self.page==p || p==Page::Discover && self.page==Page::Details;
+            let label=match p{Page::Discover=>"Home",_=>p.label()};
+            nav=nav.child(div().id(SharedString::from(format!("nav-{label}"))).flex().items_center().gap_3()
+                .h(px(40.)).px_3().rounded_lg().cursor_pointer().text_sm().font_weight(FontWeight::MEDIUM)
+                .bg(rgb(if active{0x203d2b}else{0x111713})).text_color(rgb(if active{0x72e6a1}else{0xb5c3ba}))
+                .hover(|s|s.bg(rgb(0x26382c))).on_click(cx.listener(move|this,_,_,cx|{
+                    if p==Page::Discover && (this.search_mode || this.results.is_empty() && this.latest.is_empty()){this.fetch(None,None,cx);}else{this.navigate(p,cx);}
+                })).child(div().w(px(3.)).h(px(20.)).rounded_full().bg(rgb(if active{0x59dc8f}else{0x111713}))).child(label));
         }
-        let mut body=div().flex().flex_col().gap_4().p_5().child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.page.label()));
+        nav=nav.child(div().flex_1()).child(div().text_xs().text_color(rgb(0x87998d)).px_2().child("LOCAL LIBRARY · v0.2"));
+        let header=div().h(px(64.)).flex_none().flex().items_center().gap_3().px_5().bg(rgb(0x131b16))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
+            .child(action_button("search","Search",true).on_click(cx.listener(|this,_,_,cx|{let q=this.search.read(cx).value().to_string();this.fetch(Some(q),None,cx);})))
+            .child(action_button("refresh","Home",false).on_click(cx.listener(|this,_,_,cx|this.fetch(None,None,cx))));
+        let mut body=div().flex().flex_col().gap_5().p_5();
+        if self.page!=Page::Discover{body=body.child(div().text_2xl().font_weight(FontWeight::BOLD).child(self.page.label()));}
         match self.page{
             Page::Discover=>{
-                body=body.child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.search)))
-                    .child(Button::new("search").label("Search").on_click(cx.listener(|this,_,_,cx|{let q=this.search.read(cx).value().to_string();this.fetch(Some(q),None,cx);})))
-                    .child(Button::new("trending").label("Trending").on_click(cx.listener(|this,_,_,cx|this.fetch(None,None,cx)))));
-                if self.loading{body=body.child("Loading titles…");}
-                else if self.results.is_empty(){body=body.child("No titles available. Use Search or retry Trending.");}
-                let mut grid=div().flex().flex_wrap().gap_4();
-                for a in &self.results{grid=grid.child(self.card(a,cx));}
-                body=body.child(grid);
+                if self.loading {
+                    body=body.child(div().rounded_xl().p_6().min_h(px(220.)).bg(rgb(0x17221b)).flex().flex_col().justify_center().gap_3()
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).child("Loading anime"))
+                        .child(div().text_sm().text_color(rgb(0x94aa9a)).child("Connecting to ReAnime…")));
+                    let mut grid=div().flex().flex_wrap().gap_4();
+                    for _ in 0..6 {grid=grid.child(div().w(px(150.)).h(px(216.)).rounded_lg().bg(rgb(0x1e2a22)));}
+                    body=body.child(grid);
+                }else if let Some(err)=&self.catalog_error{
+                    body=body.child(div().rounded_xl().p_6().bg(rgb(0x202821)).flex().flex_col().gap_3()
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).child("Catalog unavailable"))
+                        .child(div().text_sm().text_color(rgb(0xb6c3b9)).child(err.clone()))
+                        .child(action_button("retry","Reload home",true).on_click(cx.listener(|this,_,_,cx|this.fetch(None,None,cx)))));
+                }else if self.search_mode{
+                    if self.results.is_empty(){body=body.child("No matching titles. Try another search.");}
+                    body=body.child(self.catalog_section("Search results","search",&self.results,60,cx));
+                }else{
+                    if let Some(a)=self.results.get(self.featured).or_else(||self.latest.first()){
+                        body=body.child(self.hero(a,cx));
+                    }
+                    if !self.latest.is_empty(){body=body.child(self.catalog_section("Latest episodes","latest",&self.latest,12,cx));}
+                    if !self.results.is_empty(){body=body.child(self.catalog_section("Popular anime","popular",&self.results,36,cx));}
+                    if self.results.is_empty()&&self.latest.is_empty(){body=body.child("No catalog titles returned. Retry or search for an anime.");}
+                }
             }
             Page::Details=>{
                 body=body.child(Button::new("back").label("Back to discovery").on_click(cx.listener(|this,_,_,cx|this.navigate(Page::Discover,cx))));
                 if self.loading{body=body.child("Loading details and episodes…");}
                 if let Some(d)=&self.details{
                     let title=d.anime.title.clone();let url=provider::link(&d.anime.slug);
-                    body=body.child(div().flex().gap_4().child(div().w(px(170.)).h(px(240.)).bg(rgb(0x342c4d)).when_some(d.anime.cover.clone(),|e,u|e.child(img(SharedString::from(u)).size_full().object_fit(ObjectFit::Cover))))
+                    body=body.child(div().flex().gap_4().child(div().w(px(170.)).h(px(240.)).bg(rgb(0x26382c)).when_some(d.anime.cover.clone(),|e,u|e.child(img(SharedString::from(u)).size_full().object_fit(ObjectFit::Cover))))
                         .child(div().flex_1().flex().flex_col().gap_3().child(div().text_2xl().child(title.clone())).child(div().text_sm().child(d.anime.description.clone())).child(Button::new("save-title").label("Save to watchlist").on_click(cx.listener(move|this,_,_,cx|{this.db(|s|s.add(&title,&url),"Saved to watchlist");cx.notify();})))));
                     body=body.child(div().text_lg().child("Episodes"));
                     let mut ep=div().flex().flex_wrap().gap_2();
@@ -244,16 +321,23 @@ impl Render for AniZen {
                     .child(Button::new("clear-history").label("Clear title opening history").on_click(cx.listener(|this,_,_,cx|{this.db(|s|s.clear_history(),"History cleared");cx.notify();})));
             }
         }
-        div().size_full().flex().bg(rgb(0x100f19)).text_color(rgb(0xf5f3fa))
+        div().size_full().flex().bg(rgb(0x0e1410)).text_color(rgb(0xeaf1ec))
             .when(!self.full,|d|d.child(nav))
             .child(div().flex_1().min_w_0().flex().flex_col()
+            .when(!self.full,|d|d.child(header))
             .child(div().id("content").flex_1().min_h_0().overflow_y_scroll().child(body))
-            .child(div().p_3().bg(rgb(0x1a1727)).text_sm().text_color(rgb(0xb9a8e8)).child(self.status.clone())))
+            .child(div().p_3().bg(rgb(0x131b16)).text_sm().text_color(rgb(0x9bb2a2)).child(self.status.clone())))
     }
 }
 fn main(){
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx|{
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_http_client(artwork::ArtworkClient::new()).run(|cx|{
         gpui_kit::init(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark,None,cx);
+        gpui_kit::component::Theme::update(cx,|t|{
+            t.caret=rgb(0x59dc8f).into();
+            t.ring=rgb(0x59dc8f).into();
+            t.selection=hsla(0.39,0.65,0.57,0.30);
+        });
         gpui_kit::open_window(WindowOptions{window_bounds:Some(WindowBounds::Windowed(Bounds::centered(None,size(px(1250.),px(850.)),cx))),..Default::default()},cx,|window,cx|cx.new(|cx|AniZen::new(window,cx))).expect("Could not open AniZen");
         cx.activate(true);
     });

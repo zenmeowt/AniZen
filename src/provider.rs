@@ -7,7 +7,10 @@ use url::Url;
 
 const BASE: &str = "https://reanime.cz";
 #[derive(Clone, Debug)]
-pub struct Anime { pub slug: String, pub title: String, pub cover: Option<String>, pub description: String }
+pub struct Anime {
+    pub slug: String, pub title: String, pub cover: Option<String>, pub banner: Option<String>,
+    pub description: String, pub meta: String,
+}
 #[derive(Clone, Debug)]
 pub struct Episode { pub number: String, pub title: String }
 #[derive(Clone, Debug)]
@@ -51,17 +54,27 @@ fn title(v: &Value) -> String {
     }
     "Untitled".into()
 }
+pub fn allowed_artwork(u: &Url) -> bool {
+    u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+        && u.port().is_none()
+        && matches!(u.host_str(), Some("reanime.cz" | "s4.anilist.co" | "image.tmdb.org"))
+}
+fn artwork(s: &str) -> Option<String> {
+    Url::parse(s).ok().filter(allowed_artwork).map(|u|u.to_string())
+}
 fn parse_anime(v: &Value) -> Option<Anime> {
     let slug=string(&v["anime_id"]);
     if !slug_valid(&slug) { return None; }
     let c=&v["cover_image"];
-    let cover=[&c["extra_large"],&c["large"],&c["medium"]].into_iter()
-        .filter_map(Value::as_str).filter_map(|s| Url::parse(s).ok())
-        .find(|u|u.scheme()=="https" && u.username().is_empty() && u.password().is_none()
-            && u.host_str().is_some_and(|h|h=="reanime.cz" || h.ends_with(".anilist.co") || h=="s4.anilist.co"))
-        .map(|u|u.to_string());
+    let cover=[&c["large"],&c["medium"],&c["extra_large"],c].into_iter()
+        .filter_map(Value::as_str).find_map(artwork);
+    let banner=v["banner_image"].as_str().and_then(artwork);
     let description=string(v.get("description").or_else(||v.get("synopsis")).unwrap_or(&Value::Null));
-    Some(Anime{slug,title:title(v),cover,description})
+    let mut meta=Vec::new();
+    for k in ["format","status"] { let s=string(&v[k]); if !s.is_empty(){meta.push(s.replace('_'," "));} }
+    if let Some(year)=v["season_year"].as_u64(){meta.push(year.to_string());}
+    if let Some(score)=v["average_score"].as_f64().filter(|s|*s>0.0 && *s<=100.0){meta.push(format!("★ {:.1}",score/10.0));}
+    Some(Anime{slug,title:title(v),cover,banner,description,meta:meta.join("  ·  ")})
 }
 fn parse_list(data: &Value) -> Result<Vec<Anime>> {
     let rows=data.as_array().or_else(||data["results"].as_array()).or_else(||data["data"].as_array())
@@ -74,7 +87,11 @@ pub fn search(query: &str) -> Result<Vec<Anime>> {
     parse_list(&request_compatible("/api/v1/search", "/api/search", &[("q",query.trim()),("limit","48")])?)
 }
 pub fn trending() -> Result<Vec<Anime>> {
-    parse_list(&request("/api/top/anime",&[("period","week"),("limit","48")])?)
+    // Popularity-ranked catalog, not an unsupported time-window trending chart.
+    parse_list(&request("/api/v1/search",&[("sort","popularity_desc"),("limit","36"),("offset","0")])?)
+}
+pub fn latest() -> Result<Vec<Anime>> {
+    parse_list(&request("/api/v1/home/latest-aired",&[("limit","12")])?)
 }
 pub fn details(slug: &str) -> Result<Details> {
     ensure!(slug_valid(slug), "Invalid anime identifier");
@@ -119,11 +136,20 @@ mod tests {
     #[ignore = "requires live ReAnime network access"]
     fn live_metadata_smoke() {
         let trending = trending();
+        let latest = latest();
         let search = search("Naruto");
+        println!("Latest: {}", match &latest { Ok(v) => format!("{} titles",v.len()), Err(e) => format!("{e:#}") });
         println!("Trending: {}", match &trending { Ok(v) => format!("{} titles",v.len()), Err(e) => format!("{e:#}") });
         println!("Search: {}", match &search { Ok(v) => format!("{} titles",v.len()), Err(e) => format!("{e:#}") });
         assert!(trending.is_ok_and(|v| !v.is_empty()), "Live trending metadata unavailable");
         assert!(search.is_ok_and(|v| !v.is_empty()), "Live search metadata unavailable");
+        assert!(latest.is_ok_and(|v| !v.is_empty()), "Live latest metadata unavailable");
+    }
+    #[test] fn artwork_allowlist(){
+        assert!(artwork("https://s4.anilist.co/file/cover.jpg").is_some());
+        assert!(artwork("https://image.tmdb.org/t/p/w500/cover.jpg").is_some());
+        assert!(artwork("http://s4.anilist.co/cover.jpg").is_none());
+        assert!(artwork("https://s4.anilist.co.evil.test/cover.jpg").is_none());
     }
     #[test] fn checks_links(){
         assert_eq!(slug_from_link("https://reanime.cz/watch/example-1?ep=1").unwrap(),"example-1");
