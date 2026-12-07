@@ -24,6 +24,9 @@ pub fn reanime_url(input: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+pub fn data_dir() -> std::path::PathBuf {
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("AniZen")
+}
 pub struct Store(Connection);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -60,6 +63,15 @@ impl Store {
     }
     pub fn remove(&self,id:i64) -> Result<()> {
         self.0.execute("DELETE FROM library WHERE id=?1", [id])?; Ok(())
+    }
+    pub fn position(&self, key: &str) -> Result<f64> {
+        use rusqlite::OptionalExtension;
+        Ok(self.0.query_row("SELECT position FROM playback WHERE media_key=?1", [key], |r| r.get(0)).optional()?.unwrap_or(0.0))
+    }
+    pub fn save_position(&self, key: &str, position: f64, duration: f64) -> Result<()> {
+        if !position.is_finite() || position < 0.0 || !duration.is_finite() || duration < 0.0 { return Ok(()); }
+        self.0.execute("INSERT INTO playback(media_key,position,duration,updated_at) VALUES (?1,?2,?3,unixepoch()) ON CONFLICT(media_key) DO UPDATE SET position=excluded.position,duration=excluded.duration,updated_at=excluded.updated_at", params![key,position,duration])?;
+        Ok(())
     }
     pub fn clear_history(&self) -> Result<()> {
         self.0.execute("UPDATE library SET last_opened=NULL", [])?; Ok(())

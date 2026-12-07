@@ -8,3 +8,10 @@ CREATE TABLE IF NOT EXISTS library (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS library_recent ON library(last_opened DESC);
+
+CREATE TABLE IF NOT EXISTS playback (
+    media_key TEXT PRIMARY KEY,
+    position REAL NOT NULL CHECK(position >= 0),
+    duration REAL NOT NULL CHECK(duration >= 0),
+    updated_at INTEGER NOT NULL
+);
