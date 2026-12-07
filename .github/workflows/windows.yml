@@ -40,6 +40,9 @@ jobs:
           name: AniZen-Native-Preview
           path: AniZen-Windows-x64.zip
           if-no-files-found: error
+      - name: Check live ReAnime metadata (network-dependent)
+        continue-on-error: true
+        run: cargo test --release provider::tests::live_metadata_smoke -- --ignored --nocapture
   release:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     needs: build

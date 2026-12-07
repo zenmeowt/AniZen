@@ -57,7 +57,7 @@ impl AniZen {
                 match result{
                     Ok(Ok(Catalog::List(v)))=>{app.results=v;app.status=format!("{} titles",app.results.len());},
                     Ok(Ok(Catalog::Detail(v)))=>{app.status=format!("{} episodes",v.episodes.len());app.details=Some(v);},
-                    Ok(Err(e))=>app.status=format!("Source unavailable: {e}"),
+                    Ok(Err(e))=>app.status=format!("Source unavailable: {e:#}"),
                     Err(_)=>app.status="Catalog worker stopped unexpectedly".into(),
                 }
                 cx.notify();

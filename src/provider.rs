@@ -20,10 +20,23 @@ fn request(path: &str, query: &[(&str, &str)]) -> Result<Value> {
         .timeout_global(Some(Duration::from_secs(15))).max_redirects(0).build().into();
     let mut response = agent.get(url.as_str()).header("Accept","application/json")
         .header("User-Agent","AniZen/0.2 (desktop metadata client)").call()
-        .context("ReAnime metadata unavailable; retry or check source availability")?;
-    ensure!(response.status().is_success(), "ReAnime metadata request was not successful");
-    let raw = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string()?;
-    serde_json::from_str(&raw).context("ReAnime returned an unexpected response instead of JSON")
+        .with_context(|| format!("ReAnime {path} request failed"))?;
+    ensure!(response.status().is_success(), "ReAnime {path} returned HTTP {}; redirects are not followed", response.status());
+    let raw = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string()
+        .with_context(|| format!("Reading ReAnime {path} response failed"))?;
+    serde_json::from_str(&raw).with_context(|| format!("ReAnime {path} returned non-JSON data"))
+
+}
+// Only try an alternate metadata route when the original is explicitly absent.
+// Never retry an access denial, verification challenge, rate limit or TLS error.
+fn missing_route(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::StatusCode(404 | 410)))
+}
+fn request_compatible(primary: &str, alternative: &str, query: &[(&str, &str)]) -> Result<Value> {
+    match request(primary, query) {
+        Err(error) if missing_route(&error) => request(alternative, query),
+        other => other,
+    }
 }
 fn slug_valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -58,7 +71,7 @@ fn parse_list(data: &Value) -> Result<Vec<Anime>> {
 }
 pub fn search(query: &str) -> Result<Vec<Anime>> {
     ensure!(!query.trim().is_empty() && query.chars().count()<=150, "Enter a search query of 1–150 characters");
-    parse_list(&request("/api/v1/search",&[("q",query.trim()),("limit","48")])?)
+    parse_list(&request_compatible("/api/v1/search", "/api/search", &[("q",query.trim()),("limit","48")])?)
 }
 pub fn trending() -> Result<Vec<Anime>> {
     parse_list(&request("/api/top/anime",&[("period","week"),("limit","48")])?)
@@ -67,8 +80,8 @@ pub fn details(slug: &str) -> Result<Details> {
     ensure!(slug_valid(slug), "Invalid anime identifier");
     let raw=request(&format!("/api/v1/anime/{slug}"),&[])?;
     let anime=parse_anime(raw.get("data").unwrap_or(&raw)).context("Unrecognized anime detail")?;
-    let raw=request(&format!("/api/v1/anime/{slug}/episodes"),&[("limit","2000")])?;
-    let rows=raw["data"].as_array().context("Unrecognized episode list")?;
+    let raw=request_compatible(&format!("/api/v1/anime/{slug}/episodes"), &format!("/api/episodes/{slug}"), &[("limit","2000")])?;
+    let rows=raw.as_array().or_else(||raw["data"].as_array()).or_else(||raw["episodes"].as_array()).context("Unrecognized episode list")?;
     let mut seen=std::collections::HashSet::new();
     let mut episodes:Vec<Episode>=rows.iter().filter_map(|v|{
         let n=&v["episode_number"]; let number=if n.is_number(){n.to_string()}else{string(n)};
@@ -95,6 +108,22 @@ mod tests {
     #[test] fn parses_catalog() {
         let v=serde_json::json!({"results":[{"anime_id":"valid-1","title":{"english":"Example"}},{"anime_id":"../invalid","title":"Bad"}]});
         let a=parse_list(&v).unwrap();assert_eq!(a.len(),1);assert_eq!(a[0].title,"Example");
+    }
+    #[test] fn fallback_only_for_missing_routes() {
+        for code in [404,410,403,429,500] {
+            let error = anyhow::Error::new(ureq::Error::StatusCode(code)).context("metadata request failed");
+            assert_eq!(missing_route(&error), code == 404 || code == 410);
+        }
+    }
+    #[test]
+    #[ignore = "requires live ReAnime network access"]
+    fn live_metadata_smoke() {
+        let trending = trending();
+        let search = search("Naruto");
+        println!("Trending: {}", match &trending { Ok(v) => format!("{} titles",v.len()), Err(e) => format!("{e:#}") });
+        println!("Search: {}", match &search { Ok(v) => format!("{} titles",v.len()), Err(e) => format!("{e:#}") });
+        assert!(trending.is_ok_and(|v| !v.is_empty()), "Live trending metadata unavailable");
+        assert!(search.is_ok_and(|v| !v.is_empty()), "Live search metadata unavailable");
     }
     #[test] fn checks_links(){
         assert_eq!(slug_from_link("https://reanime.cz/watch/example-1?ep=1").unwrap(),"example-1");
